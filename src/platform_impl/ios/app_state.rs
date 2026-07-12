@@ -13,8 +13,11 @@ use std::{
   time::Instant,
 };
 
-use objc2::{rc::Retained, runtime::AnyObject, MainThreadMarker, Message};
-use objc2_ui_kit::{UIApplication, UIScene, UISceneConnectionOptions, UIWindowScene};
+use objc2::{msg_send, rc::Retained, runtime::AnyObject, MainThreadMarker, Message};
+use objc2_foundation::NSSet;
+use objc2_ui_kit::{
+  UIApplication, UIOpenURLContext, UIScene, UISceneConnectionOptions, UIWindowScene,
+};
 
 use crate::{
   dpi::LogicalSize,
@@ -500,6 +503,27 @@ pub unsafe fn scene_by_id(id: &str) -> Option<Retained<UIScene>> {
 pub unsafe fn connect_scene(scene: &UIScene, options: &UISceneConnectionOptions) {
   let did_first_scene_connect = AppState::get_mut().did_first_scene_connect;
   let is_first_scene = !did_first_scene_connect;
+
+  // Queue whatever URL this connection itself carries *before* `on_app_ready()` below can run
+  // the app's own `Ready`-triggered startup logic (e.g. a Tauri app's `.setup()` closure) -
+  // queuing an event this early costs nothing (a not-yet-running event loop just buffers it,
+  // see `AppStateImpl::NotLaunched`/`Launching`'s own `queued_events`), and gives that startup
+  // logic the best available chance of seeing "this launch is actually opening a URL" before
+  // it decides what to do by default (e.g. whether to create its own fallback window) - see
+  // `emit_opened_from_url_contexts`'s own docs. `UISceneConnectionOptions::URLContexts()` (the
+  // safe, objc2-generated wrapper) is typed as a non-optional `Retained<NSSet<...>>`, matching
+  // Apple's documented "never nil, empty set if the scene wasn't opened via a URL" contract -
+  // but a plain scene connection (no URL involved at all, i.e. every ordinary app launch) has
+  // been observed to genuinely return nil here on iOS 26 Simulator, which the generated
+  // wrapper turns into a hard panic ("unexpected NULL returned from
+  // -[UISceneConnectionOptions URLContexts]") on *every* scene connect, not just ones actually
+  // carrying a URL. Bypass that panicking wrapper with a raw, nil-tolerant message send
+  // instead.
+  let url_contexts: Option<Retained<NSSet<UIOpenURLContext>>> = msg_send![options, URLContexts];
+  if let Some(url_contexts) = url_contexts {
+    emit_opened_from_url_contexts(&url_contexts);
+  }
+
   // on scene mode, we run on_app_ready() when the main scene is connected
   // instead of on AppDelegate::didFinishLaunching
   // this optimizes app startup, since the first created window can immediately see the main scene
@@ -530,8 +554,6 @@ pub unsafe fn connect_scene(scene: &UIScene, options: &UISceneConnectionOptions)
       }));
     }
   }
-
-  emit_opened_from_url_contexts(&options.URLContexts());
 }
 
 pub unsafe fn register_window_for_scene(window: id) {
