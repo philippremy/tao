@@ -61,6 +61,23 @@ pub unsafe fn multiple_scenes_enabled() -> bool {
   (*num).as_bool()
 }
 
+unsafe fn handle_scene_window_events(scene: &UIScene, event: impl Fn() -> WindowEvent<'static>) {
+  if let Some(window_scene) = scene.downcast_ref::<UIWindowScene>() {
+    let windows = window_scene.windows();
+
+    if windows.is_empty() {
+      log::debug!("scene has no windows; no window events were emitted");
+    }
+
+    for window in windows {
+      app_state::handle_nonuser_event(EventWrapper::StaticEvent(Event::WindowEvent {
+        window_id: RootWindowId(window.into()),
+        event: event(),
+      }));
+    }
+  }
+}
+
 define_class!(
   #[unsafe(super(NSObject))]
   #[name = "TaoSceneDelegate"]
@@ -83,39 +100,43 @@ define_class!(
       }
     }
 
+    // iOS may disconnect a scene because the user closed it, or because
+    // the system discarded a backgrounded scene to free resources. A
+    // restored scene goes through `scene:willConnectToSession:` again
+    // and gets a new `UIWindow` and `WindowId`.
     #[unsafe(method(sceneDidDisconnect:))]
-    fn sceneDidDisconnect(&self, _scene: &UIScene) {}
+    fn sceneDidDisconnect(&self, scene: &UIScene) {
+      unsafe {
+        if app_state::is_terminated() {
+          log::debug!("ignoring `sceneDidDisconnect` after application termination");
+          return;
+        }
+
+        handle_scene_window_events(scene, || WindowEvent::Destroyed);
+      }
+    }
 
     #[unsafe(method(sceneDidBecomeActive:))]
     fn sceneDidBecomeActive(&self, scene: &UIScene) {
       unsafe {
-        if let Some(window_scene) = scene.downcast_ref::<UIWindowScene>() {
-          for window in window_scene.windows() {
-            app_state::handle_nonuser_event(EventWrapper::StaticEvent(Event::WindowEvent {
-              window_id: RootWindowId(window.into()),
-              event: WindowEvent::Focused(true),
-            }));
-          }
-        }
+        handle_scene_window_events(scene, || WindowEvent::Focused(true));
       }
     }
 
     #[unsafe(method(sceneWillResignActive:))]
     fn sceneWillResignActive(&self, scene: &UIScene) {
       unsafe {
-        if let Some(window_scene) = scene.downcast_ref::<UIWindowScene>() {
-          for window in window_scene.windows() {
-            app_state::handle_nonuser_event(EventWrapper::StaticEvent(Event::WindowEvent {
-              window_id: RootWindowId(window.into()),
-              event: WindowEvent::Focused(false),
-            }));
-          }
-        }
+        handle_scene_window_events(scene, || WindowEvent::Focused(false));
+        handle_scene_window_events(scene, || WindowEvent::Suspended);
       }
     }
 
     #[unsafe(method(sceneWillEnterForeground:))]
-    fn sceneWillEnterForeground(&self, _scene: &UIScene) {}
+    fn sceneWillEnterForeground(&self, scene: &UIScene) {
+      unsafe {
+        handle_scene_window_events(scene, || WindowEvent::Resumed);
+      }
+    }
 
     #[unsafe(method(sceneDidEnterBackground:))]
     fn sceneDidEnterBackground(&self, _scene: &UIScene) {}
@@ -180,14 +201,12 @@ define_class!(
 
   #[allow(non_snake_case)]
   unsafe impl UIWindowSceneDelegate for TaoSceneDelegate {
-    #[unsafe(method(preferredWindowingControlStyleForScene:))]
+    #[unsafe(method_id(preferredWindowingControlStyleForScene:))]
     fn preferredWindowingControlStyleForScene(
       &self,
       _window_scene: &UIWindowScene,
-    ) -> Option<std::ptr::NonNull<UISceneWindowingControlStyle>> {
-      std::ptr::NonNull::new(Retained::autorelease_ptr(
-        UISceneWindowingControlStyle::minimalStyle(),
-      ))
+    ) -> Retained<UISceneWindowingControlStyle> {
+      UISceneWindowingControlStyle::minimalStyle()
     }
   }
 );
