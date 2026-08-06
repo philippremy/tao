@@ -101,6 +101,18 @@ impl Inner {
         window.makeKeyAndVisible();
         return;
       };
+      // Nothing to activate if this window's scene is already the foreground-active one -
+      // return before issuing any request at all, rather than asking SpringBoard to redo a
+      // transition it has already performed (or, worse, is still performing). A redundant
+      // activation request during a scene's own launch transition is a real, reported iPadOS 15
+      // bug: the app finishes launching and loads its content, then SpringBoard transitions
+      // straight back to the home screen (`application` -> `home-screen`), leaving the app alive
+      // and correct but backgrounded. This guard also keeps the 17+ branch below safe now that
+      // it genuinely activates a session (see its own comment) instead of silently doing nothing.
+      if scene.activationState() == UISceneActivationState::ForegroundActive {
+        return;
+      }
+
       let mtm = MainThreadMarker::new().unwrap();
       let application = UIApplication::sharedApplication(mtm);
 
@@ -111,10 +123,17 @@ impl Inner {
       // when we support multiple scenes, request the activation of this window's scene
       if application.supportsMultipleScenes() {
         if operating_system_version().0 >= 17 {
-          application.activateSceneSessionForRequest_errorHandler(
-            &UISceneSessionActivationRequest::request(),
-            Some(&error_handler),
-          );
+          // `requestWithSession:`, not the bare `request:` this used to build - a request with no
+          // session attached does not mean "activate the scene I'm calling from," it means "give
+          // me a *new* scene" (the same thing passing `nil` for `sceneSession` means on the
+          // deprecated pre-17 API below), so the two branches were not doing the same thing at
+          // all: only the pre-17 one actually activated this window's own scene, while the 17+
+          // one silently did nothing useful. That asymmetry hid a real, reported iPadOS 15 bug
+          // for a long time - an app calling `set_focus()` behaved one way on iOS 17+ (no-op) and
+          // another on iOS 15/16 (a genuine SpringBoard scene-activation request), so the
+          // problem only ever reproduced on older devices.
+          let request = UISceneSessionActivationRequest::requestWithSession(&scene.session());
+          application.activateSceneSessionForRequest_errorHandler(&request, Some(&error_handler));
         } else {
           #[allow(deprecated)]
           application.requestSceneSessionActivation_userActivity_options_errorHandler(
